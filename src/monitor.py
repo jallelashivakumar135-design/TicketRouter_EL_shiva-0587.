@@ -1,4 +1,3 @@
-
 import os
 import json
 import requests
@@ -9,9 +8,10 @@ from evidently import Report
 from evidently.presets import DataDriftPreset
 
 
+# Deployed Render Backend API
 API_URL = os.getenv(
     "TICKETROUTER_API_URL",
-    "https://ticketrouter-api.onrender.com/api/tickets"
+    "https://ticketrouter-el-shiva-0587.onrender.com/api/tickets"
 )
 
 REFERENCE_PATH = "reference_monitoring.csv"
@@ -42,47 +42,85 @@ def build_monitoring_features(
 
 
 def fetch_production_tickets():
-    response = requests.get(API_URL, timeout=60)
+
+    print("Connecting to deployed TicketRouter API...")
+    print("API URL:", API_URL)
+
+    response = requests.get(API_URL, timeout=120)
+
+    print("HTTP Status:", response.status_code)
+
     response.raise_for_status()
 
-    tickets = response.json().get("tickets", [])
+    data = response.json()
+
+    tickets = data.get("tickets", [])
 
     if not tickets:
-        raise RuntimeError("No production tickets available.")
+        raise RuntimeError(
+            "No production tickets available. "
+            "Please submit tickets through deployed frontend."
+        )
+
+    print("Production tickets fetched:", len(tickets))
 
     return pd.DataFrame([
         {
             "subject": t.get("subject") or "",
             "description": t.get("description") or "",
-            "queue": t.get("predicted_queue")
+            "queue": t.get("predicted_queue") or "Unknown"
         }
         for t in tickets
     ])
 
 
 def run_monitoring():
+
     os.makedirs(REPORT_DIR, exist_ok=True)
 
-    # Load the privacy-safe baseline artifact.
-    # This file is committed to GitHub and requires no DVC access.
+    # Load reference monitoring dataset
+    print("Loading reference monitoring dataset...")
+
     reference = pd.read_csv(REFERENCE_PATH)
 
-    required_columns = {"text_length", "word_count", "queue"}
+    required_columns = {
+        "text_length",
+        "word_count",
+        "queue"
+    }
+
     if not required_columns.issubset(reference.columns):
         raise ValueError(
             f"Reference dataset missing columns: "
             f"{required_columns - set(reference.columns)}"
         )
 
-    reference["text_length"] = reference["text_length"].astype("float64")
-    reference["word_count"] = reference["word_count"].astype("float64")
+    reference["text_length"] = reference[
+        "text_length"
+    ].astype("float64")
+
+    reference["word_count"] = reference[
+        "word_count"
+    ].astype("float64")
+
     reference["queue"] = reference["queue"].astype(str)
 
+    print("Reference records:", len(reference))
+
+    # Fetch production tickets
     production_raw = fetch_production_tickets()
 
+    # Build current monitoring features
     current = build_monitoring_features(production_raw)
 
-    report = Report([DataDriftPreset()])
+    print("Current records:", len(current))
+
+    # Run Evidently Data Drift Report
+    print("Running Evidently Data Drift Monitoring...")
+
+    report = Report([
+        DataDriftPreset()
+    ])
 
     snapshot = report.run(
         current_data=current,
@@ -91,18 +129,27 @@ def run_monitoring():
 
     report_data = snapshot.dict()
 
+    # Extract dataset drift metrics
     dataset_metric = next(
         m for m in report_data["metrics"]
         if m["metric_name"].startswith("DriftedColumnsCount")
     )
 
-    drifted_count = int(dataset_metric["value"]["count"])
-    drift_share = float(dataset_metric["value"]["share"])
+    drifted_count = int(
+        dataset_metric["value"]["count"]
+    )
 
+    drift_share = float(
+        dataset_metric["value"]["share"]
+    )
+
+    # Extract individual feature metrics
     features = []
 
     for metric in report_data["metrics"]:
+
         if metric["metric_name"].startswith("ValueDrift"):
+
             score = float(metric["value"])
             threshold = float(metric["config"]["threshold"])
 
@@ -114,7 +161,12 @@ def run_monitoring():
                 "drift_detected": bool(score > threshold)
             })
 
-    status = "DRIFT DETECTED" if drift_share >= 0.5 else "NORMAL"
+    # Determine monitoring status
+    status = (
+        "DRIFT DETECTED"
+        if drift_share >= 0.5
+        else "NORMAL"
+    )
 
     output = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -127,7 +179,10 @@ def run_monitoring():
         "features": features
     }
 
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    # Save monitoring reports
+    timestamp = datetime.now(timezone.utc).strftime(
+        "%Y%m%d_%H%M%S"
+    )
 
     json_path = f"{REPORT_DIR}/monitoring_status_{timestamp}.json"
     html_path = f"{REPORT_DIR}/drift_report_{timestamp}.html"
@@ -137,9 +192,11 @@ def run_monitoring():
 
     snapshot.save_html(html_path)
 
+    print("\nMONITORING RESULTS")
     print(json.dumps(output, indent=2))
-    print(f"\nHTML report: {html_path}")
-    print(f"JSON report: {json_path}")
+
+    print("\nHTML report:", html_path)
+    print("JSON report:", json_path)
 
     return output
 
